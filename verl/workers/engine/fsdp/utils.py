@@ -120,4 +120,27 @@ def unfuse_moe_params(weights, model_type: str | None = None):
                 yield f"{base}.{expert_id}.down_proj.weight", tensor[expert_id].contiguous()
             continue
 
+        # Transformers 5 packs NemotronH routed experts into
+        # ``mixer.experts.up_proj`` / ``down_proj`` with shape
+        # ``[num_experts, out, in]`` and no ``.weight`` suffix. vLLM's
+        # NemotronH loader is non-gated, so it skips that fused tensor
+        # (the "Unexpected gate/up projection names: up_proj" warning) and
+        # only copies ``experts.{id}.up_proj.weight``. Leaving the packed
+        # tensor unmatched keeps the dummy expert init, which is most of
+        # this model, and the rollout stops after a few dozen tokens.
+        if model_type == "nemotron_h" and tensor.dim() == 3:
+            for proj in ("up_proj", "down_proj"):
+                suffix = f".mixer.experts.{proj}"
+                if name.endswith(suffix):
+                    base = name[: -len(suffix)]
+                    for expert_id in range(tensor.size(0)):
+                        yield (
+                            f"{base}.mixer.experts.{expert_id}.{proj}.weight",
+                            tensor[expert_id].contiguous(),
+                        )
+                    break
+            else:
+                yield name, tensor
+            continue
+
         yield name, tensor

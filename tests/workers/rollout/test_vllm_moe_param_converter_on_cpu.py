@@ -52,6 +52,36 @@ def test_qwen_moe_packed_weights_are_expanded_per_expert():
     ]
 
 
+def test_nemotron_h_packed_experts_are_expanded_per_expert():
+    up = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
+    down = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3)
+    shared = torch.randn(4, 4)
+
+    converted = _collect(
+        [
+            ("model.layers.3.mixer.experts.up_proj", up),
+            ("model.layers.3.mixer.experts.down_proj", down),
+            ("model.layers.3.mixer.shared_experts.up_proj.weight", shared),
+            ("model.layers.3.mixer.A_log", torch.zeros(4)),
+        ],
+        "nemotron_h",
+    )
+
+    assert [name for name, _ in converted] == [
+        "model.layers.3.mixer.experts.0.up_proj.weight",
+        "model.layers.3.mixer.experts.1.up_proj.weight",
+        "model.layers.3.mixer.experts.0.down_proj.weight",
+        "model.layers.3.mixer.experts.1.down_proj.weight",
+        "model.layers.3.mixer.shared_experts.up_proj.weight",
+        "model.layers.3.mixer.A_log",
+    ]
+    assert torch.equal(converted[0][1], up[0])
+    assert torch.equal(converted[1][1], up[1])
+    assert torch.equal(converted[2][1], down[0])
+    assert torch.equal(converted[3][1], down[1])
+    assert converted[4][1] is shared
+
+
 def test_gpt_oss_packed_weights_are_not_expanded():
     gate_up = torch.randn(2, 8, 6)
     down = torch.randn(2, 3, 8)
