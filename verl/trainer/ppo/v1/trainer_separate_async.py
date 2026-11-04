@@ -165,6 +165,11 @@ class PPOTrainerSeparateAsync(PPOTrainer):
         bypass_recomputing_logprobs = rollout_corr_config and rollout_corr_config.get("bypass_mode", False)
         if bypass_recomputing_logprobs:
             return super()._compute_old_log_prob(batch, metrics)
+        # One sync per step has a single mini-batch on the current weights.
+        # The CPU snapshot is only needed when several mini-batches share one
+        # older policy. Skipping it keeps IcePop's recomputed logprobs.
+        if self.parameter_sync_step == 1:
+            return super()._compute_old_log_prob(batch, metrics)
 
         if self.local_trigger_step == 0:
             self.actor_rollout_wg.save_model_to_cpu(0)

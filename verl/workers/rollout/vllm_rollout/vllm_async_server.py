@@ -75,6 +75,18 @@ _VLLM_VERSION = version.parse(vllm.__version__)
 
 # Max wait for admissions already past the submission gate to reach the engine.
 _GATE_BARRIER_TIMEOUT_S = 60.0
+# Once a weight sync has closed the gate, how long to wait for vLLM's abort
+# output before returning aborted so the client can retry. The output is not
+# always delivered (jobs 24387 and 24388: engines idle, groups stuck running).
+_ABORT_OUTPUT_TIMEOUT_S = 5.0
+_STREAM_END = object()
+_PAUSED = object()
+
+
+def _consume_abandoned_generate(task: asyncio.Task) -> None:
+    """Mark an abandoned engine stream's exception retrieved."""
+    if not task.cancelled():
+        task.exception()
 
 if os.getenv("VERL_USE_GPT_OSS", "0") == "1":
     get_encoding()
@@ -563,6 +575,29 @@ class vLLMHttpServer:
         self.task = asyncio.create_task(asyncio.to_thread(run_headless_wrapper))
         self.task.add_done_callback(on_run_headless_done)
 
+    async def _next_generation_output(self, generator):
+        """Next engine output, or a sentinel if the stream ends or a weight sync wins.
+
+        ``pause_generation`` is supposed to push a finished abort output. On the
+        standalone sampler that output never arrives: the engine goes idle and
+        the agent loop stays running. Once the submission gate is closed, wait
+        briefly for the abort output, then give up so the client can retry
+        after resume.
+        """
+        task = asyncio.ensure_future(generator.__anext__())
+        try:
+            while not task.done():
+                if self._submission_paused:
+                    done, _pending = await asyncio.wait({task}, timeout=_ABORT_OUTPUT_TIMEOUT_S)
+                    if not done:
+                        task.add_done_callback(_consume_abandoned_generate)
+                        return _PAUSED
+                else:
+                    await asyncio.wait({task}, timeout=0.25)
+            return task.result()
+        except StopAsyncIteration:
+            return _STREAM_END
+
     async def generate(
         self,
         prompt_ids: list[int],
@@ -683,11 +718,20 @@ class vLLMHttpServer:
                 priority=priority,
             )
 
-            # Get final response
+            # Get final response. A weight sync can close the gate while this
+            # stream is open; do not wait forever for an abort output that the
+            # idle engine will never send.
             final_res: Optional[RequestOutput] = None
             admitted = False
+            paused = False
             try:
-                async for output in generator:
+                while True:
+                    output = await self._next_generation_output(generator)
+                    if output is _STREAM_END:
+                        break
+                    if output is _PAUSED:
+                        paused = True
+                        break
                     if not admitted:
                         admitted = True
                         self._admitting -= 1
@@ -695,7 +739,14 @@ class vLLMHttpServer:
             finally:
                 if not admitted:
                     self._admitting -= 1
-            assert final_res is not None
+            if final_res is None:
+                return TokenOutput(
+                    token_ids=[],
+                    log_probs=None,
+                    routed_experts=None,
+                    stop_reason="aborted",
+                    extra_fields={"global_steps": self.global_steps},
+                )
 
         extra_fields = {"global_steps": self.global_steps}
         # Handle abort case: when the request is aborted by pause_generation(abort),
@@ -727,8 +778,9 @@ class vLLMHttpServer:
         if self.config.enable_rollout_routing_replay:
             routed_experts = final_res.outputs[0].routed_experts
 
-        # Determine stop reason from finish_reason
-        finish_reason = final_res.outputs[0].finish_reason
+        # Determine stop reason from finish_reason. A weight sync that wins
+        # the race is an abort even if the last streamed chunk was unfinished.
+        finish_reason = "abort" if paused else final_res.outputs[0].finish_reason
         if finish_reason == "abort":
             stop_reason = "aborted"
         elif finish_reason in ("stop", "length"):
@@ -888,7 +940,11 @@ class vLLMHttpServer:
         # TODO: use the real release_kv_cache() method after vllm supports it (vllm#44890/46438)
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
-        if self.rollout_mode == RolloutMode.COLOCATED:
+        if self.rollout_mode != RolloutMode.HYBRID:
+            # A standalone sampler owns its GPUs, so the weights can stay put
+            # and NCCL overwrites them. Level-2 sleep discards those buffers
+            # while aborted requests are still draining, and the generators
+            # never finish after the wake (job 24387, 9 groups stuck running).
             return
         await self.engine.sleep(level=self._resolve_sleep_level())
         await self.engine.wake_up(tags=["weights"])
@@ -897,7 +953,7 @@ class vLLMHttpServer:
         """Restore kv_cache GPU memory after a weight sync. Counterpart to release_kv_cache()."""
         if self.node_rank != 0 or not self.config.free_cache_engine:
             return
-        if self.rollout_mode == RolloutMode.COLOCATED:
+        if self.rollout_mode != RolloutMode.HYBRID:
             return
         await self.engine.wake_up(tags=["kv_cache"])
         await self.engine.reset_prefix_cache(reset_connector=True)
@@ -993,7 +1049,16 @@ class vLLMHttpServer:
                 clear_cache=reset_prefix_cache,
             )
 
-            logger.info(f"Aborted {len(request_ids)} requests: {request_ids}")
+            # pause_generation drops in-flight requests on the engine side, but
+            # their client queues sometimes never receive a finished output.
+            # Finish anything still registered so generate() can return aborted
+            # and the partial-rollout client can retry after resume.
+            lingering = list(self.engine.output_processor.request_states.keys())
+            if lingering:
+                await self.engine.abort(lingering, internal=True)
+            logger.info(
+                f"weight sync aborted {len(request_ids)} requests, forced {len(lingering)} still waiting"
+            )
             return {"aborted_count": len(request_ids), "request_ids": request_ids}
 
         except Exception:
