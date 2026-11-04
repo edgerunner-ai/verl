@@ -360,6 +360,7 @@ class vLLMHttpServer:
             "gpu_memory_utilization": self.config.gpu_memory_utilization,
             "disable_log_stats": self.config.disable_log_stats,
             "tensor_parallel_size": self.config.tensor_model_parallel_size,
+            "pipeline_parallel_size": self.config.pipeline_model_parallel_size,
             "seed": self.replica_rank + self.config.seed,
             "override_generation_config": json.dumps(override_generation_config),
             "quantization": quantization,
@@ -395,11 +396,21 @@ class vLLMHttpServer:
                 args["served_model_name"] = served_model_name
 
         if self.config.mtp is not None and self.config.mtp.enable and self.config.mtp.enable_rollout:
-            args["speculative_config"] = build_mtp_speculative_config(
+            speculative_config = build_mtp_speculative_config(
                 self.config.mtp.method,
                 self.config.mtp.num_speculative_tokens,
                 args.get("speculative_config"),
             )
+            # Draft loading follows this config, not the serve path. Without the
+            # pinned snapshot it resolves the Hub id to the default branch and
+            # tries to create a new cache directory.
+            local_path = getattr(self.model_config, "local_path", None)
+            revision = getattr(self.model_config, "revision", None)
+            if local_path and "model" not in speculative_config:
+                speculative_config["model"] = local_path
+            if revision and "revision" not in speculative_config:
+                speculative_config["revision"] = revision
+            args["speculative_config"] = speculative_config
 
         if self.config.data_parallel_size > 1:
             assert self.gpus_per_node % self.config.tensor_model_parallel_size == 0, (
@@ -1188,9 +1199,10 @@ class vLLMHttpServer:
                 raise NotImplementedError("delta_sharded with vLLM requires data_parallel_size=1")
             if self.config.disaggregation.enabled:
                 raise NotImplementedError("delta_sharded with vLLM does not support PD disaggregation")
-            # config.pipeline_model_parallel_size > 1 is already rejected globally;
             # engine_kwargs is forwarded verbatim to vLLM, so close topology
             # override paths that would bypass VERL's worker and IPC mapping.
+            # Teachers may set pipeline_model_parallel_size > 1; delta weight
+            # sync still requires a single pipeline stage.
             if int(engine_kwargs.get("data_parallel_size") or 1) > 1:
                 raise NotImplementedError("delta_sharded with vLLM requires data_parallel_size=1")
             if int(engine_kwargs.get("pipeline_parallel_size") or 1) > 1:

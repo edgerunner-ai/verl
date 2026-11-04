@@ -316,11 +316,10 @@ class RolloutConfig(BaseConfig):
                     f"tensor_model_parallel_size={self.tensor_model_parallel_size})"
                 )
 
-        if self.pipeline_model_parallel_size > 1:
-            if self.name == "vllm" or self.name == "sglang" or self.name == "trtllm":
-                raise NotImplementedError(
-                    f"Current rollout {self.name=} not implemented pipeline_model_parallel_size > 1 yet."
-                )
+        if self.pipeline_model_parallel_size > 1 and self.name in ("sglang", "trtllm"):
+            raise NotImplementedError(
+                f"Current rollout {self.name=} not implemented pipeline_model_parallel_size > 1 yet."
+            )
 
         # Hydra passes this as dict/DictConfig; coerce to dataclass so
         # downstream .enabled etc. work. BaseConfig is frozen, hence object.__setattr__.
