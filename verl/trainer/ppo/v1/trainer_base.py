@@ -1762,6 +1762,10 @@ class PPOTrainer(ABC):
             "dataloader_kwargs": {"shuffle": self.config.actor_rollout_ref.actor.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
+        if is_distillation_enabled(self.config.get("distillation")):
+            closure_cfg = self.distillation_config.closure_aware
+            if closure_cfg.get("enabled", False):
+                extra_info["closure_token_ids"] = list(closure_cfg.get("closure_token_ids", [101]))
         batch.extra_info.update(extra_info)
 
         output: TensorDict = self.actor_rollout_wg.update_actor(batch)

@@ -69,6 +69,11 @@ class DistillationLossConfig(BaseConfig):
     loss_max_clamp: Optional[float] = 10.0
     log_prob_min_clamp: Optional[float] = -10.0
 
+    # Add the residual so a detached K3 policy-gradient term plus this
+    # correction equals the clamped token-wise K1 target, including where
+    # the K3 score saturates loss_max_clamp.
+    k3_add_pathwise_loss: bool = False
+
     # Chunked top-K log-probs (opt-in, avoids [B, T, V] log_softmax buffer
     # at long context). Only consumed by ``loss_mode='forward_kl_topk'``.
     # Default ``False`` to preserve short-context performance (chunked path
@@ -277,6 +282,45 @@ class DistillationTeacherModelConfig(BaseConfig):
 
 
 @dataclass
+class ClosureAwareConfig(BaseConfig):
+    """Sparse fixed-prefix closure proposal.
+
+    Scores the teacher-supported closure token at fixed on-policy prefixes.
+    ``constraint_mode=proposal_probability`` is the job-21771 objective:
+    an importance-weighted estimate of -lambda * grad p(close | prefix).
+    """
+
+    enabled: bool = False
+    closure_token_ids: list[int] = field(default_factory=lambda: [101])
+    anchor_depths: list[int] = field(default_factory=lambda: [128, 512, 1024, 2048])
+    anchor_offsets_before_observed_close: list[int] = field(default_factory=lambda: [128, 32, 0])
+    anchor_offsets_from_end_for_no_close: list[int] = field(default_factory=lambda: [512, 128])
+    max_anchors_per_sequence: int = 4
+    teacher_min_probability: float = 1e-6
+    target_ratio: float = 0.5
+    proposal_rate: float = 0.25
+    constraint_mode: str = "proposal_probability"
+    constraint_weight: float = 0.0
+
+    def __post_init__(self):
+        if not self.closure_token_ids:
+            raise ValueError("closure_token_ids must not be empty")
+        if not self.anchor_depths or any(depth < 0 for depth in self.anchor_depths):
+            raise ValueError("anchor_depths must contain non-negative depths")
+        if self.max_anchors_per_sequence <= 0:
+            raise ValueError("max_anchors_per_sequence must be positive")
+        if not 0.0 <= self.teacher_min_probability <= 1.0:
+            raise ValueError("teacher_min_probability must be in [0, 1]")
+        if not 0.0 < self.target_ratio <= 1.0:
+            raise ValueError("target_ratio must be in (0, 1]")
+        if self.constraint_mode != "proposal_probability":
+            raise ValueError(
+                "Only constraint_mode='proposal_probability' is wired on this verl tree "
+                f"(got {self.constraint_mode!r})."
+            )
+
+
+@dataclass
 class DistillationConfig(BaseConfig):
     """Configuration for on-policy distillation.
 
@@ -323,6 +367,7 @@ class DistillationConfig(BaseConfig):
     teacher_models: dict[str, DistillationTeacherModelConfig] = field(default_factory=dict)
     teacher_key: str = "data_source"
     distillation_loss: DistillationLossConfig = field(default_factory=DistillationLossConfig)
+    closure_aware: ClosureAwareConfig = field(default_factory=ClosureAwareConfig)
 
     def __post_init__(self):
         if not self.enabled:

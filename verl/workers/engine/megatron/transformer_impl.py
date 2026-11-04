@@ -87,6 +87,135 @@ logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
+def _patch_mamba_dtensor_refresh_cache() -> None:
+    """Let MambaMixer.refresh_cache run under Megatron-FSDP.
+
+    ``A_log`` is a DTensor and ``_A_neg_exp_cache`` is a plain buffer. The
+    stock ``copy_`` raises on that mix while Bridge finalizes an HF import.
+    """
+    try:
+        from megatron.core.ssm.mamba_mixer import MambaMixer
+    except Exception:
+        return
+    if getattr(MambaMixer.refresh_cache, "_verl_dtensor_safe", False):
+        return
+
+    @torch.no_grad()
+    def refresh_cache(self) -> None:
+        from torch.distributed.tensor import DTensor
+
+        src = -torch.exp(self.A_log.detach().float())
+        dst = self._A_neg_exp_cache
+        src_local = src.to_local() if isinstance(src, DTensor) else src
+        dst_local = dst.to_local() if isinstance(dst, DTensor) else dst
+        # Megatron-FSDP may shard A_log and leave the plain cache at the
+        # pre-shard size (or the other way around), so a rank can see 128 vs 0.
+        # Training reads A_log directly; eval decode reads this cache, which
+        # must match the local A_log shard. to_local() is not a collective.
+        if src_local.shape == dst_local.shape:
+            if dst_local.numel() > 0:
+                dst_local.copy_(src_local)
+        elif src_local.numel() > 0:
+            self._A_neg_exp_cache = src_local.detach().clone()
+        self._A_neg_exp_cache_stale = False
+
+    refresh_cache._verl_dtensor_safe = True
+    MambaMixer.refresh_cache = refresh_cache
+
+
+def _closure_source_positions(batch: TensorDict) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-sequence logit rows that predict the token at each closure anchor depth.
+
+    Mirrors ``FSDPEngineWithLMHead._student_close_log_probs``: anchor depths are
+    response offsets, and the row that predicts response token ``d`` is
+    ``prompt_len + d - 1``. Returns ``(positions, valid)``, both ``(bsz, anchors)``.
+    """
+    anchor_depths = batch["closure_anchor_depths"]
+    anchor_mask = batch["closure_anchor_mask"]
+    if getattr(anchor_depths, "is_nested", False):
+        anchor_depths = anchor_depths.to_padded_tensor(-1)
+    if getattr(anchor_mask, "is_nested", False):
+        anchor_mask = anchor_mask.to_padded_tensor(False)
+    device = batch["input_ids"].device
+    anchor_depths = anchor_depths.to(device=device, dtype=torch.long)
+    anchor_mask = anchor_mask.to(device=device, dtype=torch.bool)
+    total_lengths = batch["input_ids"].offsets().diff().to(device)
+    response_lengths = batch["responses"].offsets().diff().to(device)
+    prompt_lengths = total_lengths - response_lengths
+    positions = prompt_lengths.unsqueeze(1) + anchor_depths - 1
+    valid = (
+        anchor_mask
+        & (anchor_depths >= 0)
+        & (anchor_depths < response_lengths.unsqueeze(1))
+        & (positions >= 0)
+        & (positions < total_lengths.unsqueeze(1))
+    )
+    return positions, valid
+
+
+def _closure_row_indicator(batch: TensorDict) -> torch.Tensor:
+    """Jagged ``(bsz, seq)`` int tensor that is 1 on closure anchor logit rows.
+
+    Passed as a logits-processor argument so it is packed exactly like the labels.
+    """
+    positions, valid = _closure_source_positions(batch)
+    rows = []
+    for length, pos, ok in zip(batch["input_ids"].offsets().diff().tolist(), positions, valid, strict=True):
+        indicator = torch.zeros(length, dtype=torch.int32, device=positions.device)
+        indicator[pos[ok]] = 1
+        rows.append(indicator)
+    return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+
+
+def _vocab_parallel_closure_log_mass(
+    logits: torch.Tensor, closure_rows: torch.Tensor, closure_token_ids: list[int]
+) -> torch.Tensor:
+    """log p(closure tokens) on the flagged rows of packed, vocab-parallel logits.
+
+    ``logits`` is ``(1, nnz, vocab/tp)`` and ``closure_rows`` is ``(1, nnz)``. Only the
+    flagged rows are upcast, so the full-vocab softmax is never materialized. Returns a
+    ``(1, nnz)`` float tensor that is zero off the flagged rows.
+    """
+    from megatron.core.tensor_parallel.mappings import reduce_from_tensor_model_parallel_region
+
+    rows = closure_rows[0].bool()
+    out = torch.zeros(rows.shape, dtype=torch.float32, device=logits.device)
+    anchor_logits = logits[0, rows].float()
+    if anchor_logits.shape[0] == 0:
+        return out.unsqueeze(0)
+
+    tp_group = mpu.get_tensor_model_parallel_group()
+    tp_size = mpu.get_tensor_model_parallel_world_size()
+    local_vocab = anchor_logits.shape[-1]
+    vocab_start = mpu.get_tensor_model_parallel_rank() * local_vocab
+    ids = torch.as_tensor(closure_token_ids, device=logits.device, dtype=torch.long) - vocab_start
+    ids = ids[(ids >= 0) & (ids < local_vocab)]
+
+    row_max = anchor_logits.max(dim=-1).values.detach()
+    if tp_size > 1:
+        torch.distributed.all_reduce(row_max, op=torch.distributed.ReduceOp.MAX, group=tp_group)
+    shifted = anchor_logits - row_max.unsqueeze(-1)
+    all_mass = shifted.exp().sum(dim=-1)
+    close_mass = shifted.index_select(-1, ids).exp().sum(dim=-1)
+    if tp_size > 1:
+        all_mass = reduce_from_tensor_model_parallel_region(all_mass)
+        close_mass = reduce_from_tensor_model_parallel_region(close_mass)
+    close_log_mass = close_mass.clamp_min(1e-30).log() - all_mass.log()
+    return out.masked_scatter(rows, close_log_mass).unsqueeze(0)
+
+
+def _student_close_log_probs_from_tokens(closure_log_mass: torch.Tensor, batch: TensorDict) -> torch.Tensor:
+    """Gather per-token closure log mass at each anchor; NaN where the anchor is invalid."""
+    positions, valid = _closure_source_positions(batch)
+    per_sequence = closure_log_mass.unbind()
+    gathered = []
+    for values, pos in zip(per_sequence, positions, strict=True):
+        safe = pos.clamp(min=0, max=values.shape[0] - 1)
+        gathered.append(values[safe])
+    close = torch.stack(gathered)
+    return torch.where(valid, close, torch.full_like(close, float("nan")))
+
+
 def _resolve_fused_temperature(temperature: float | torch.Tensor) -> float:
     """Return the scalar temperature required by fused linear cross entropy."""
     values = torch.as_tensor(temperature).detach().flatten()
@@ -1187,6 +1316,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
         }
 
     def prepare_model_outputs(self, output: dict, data: TensorDict):
+        if isinstance(output, dict) and "closure_log_mass" in output:
+            output["student_close_log_probs"] = _student_close_log_probs_from_tokens(
+                output.pop("closure_log_mass"), data
+            )
         return output
 
     def _lm_head_logits_processor(
@@ -1202,6 +1335,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
         logits_processor_func: Callable,
         batch: TensorDict,
         data_format: str,
+        closure_token_ids: list[int] | None = None,
+        closure_rows: torch.Tensor | None = None,
     ):
         assert logits.shape[:2] == label.shape[:2]
         # avoid non-positive temperature such as padding
@@ -1209,6 +1344,10 @@ class MegatronEngineWithLMHead(MegatronEngine):
         assert torch.all(temperature > 0).item(), f"temperature tensor must be positive. Got {temperature}"
         logits.div_(temperature.unsqueeze(dim=-1).to(logits.dtype))
         ret = {}
+        if closure_rows is not None:
+            # Entropy and log-prob kernels below modify logits in place, so read
+            # the anchor rows first.
+            ret["closure_log_mass"] = _vocab_parallel_closure_log_mass(logits, closure_rows, closure_token_ids)
         # sum_pi_squared is non-destructive — must run before vocab_parallel_entropy.
         if calculate_sum_pi_squared:
             ret["sum_pi_squared"] = vocab_parallel_sum_pi_squared(logits)
@@ -1326,6 +1465,20 @@ class MegatronEngineWithLMHead(MegatronEngine):
         else:
             raise NotImplementedError(f"Pad mode {pad_mode} is not supported for megatron engine")
 
+        # The closure-aware distillation term needs the student's log p(close) at
+        # sparse anchor prefixes. The trainer attaches closure_token_ids only to
+        # actor updates, so log-prob recomputation skips this.
+        closure_token_ids = tu.get_non_tensor_data(batch, key="closure_token_ids", default=None)
+        compute_closure = (
+            logits_processor_func is not None
+            and closure_token_ids is not None
+            and "closure_anchor_depths" in batch.keys()
+        )
+        if compute_closure and (use_fused_kernels or not self.engine_config.use_remove_padding):
+            raise NotImplementedError(
+                "closure_aware distillation on Megatron requires use_fused_kernels=False and use_remove_padding=True"
+            )
+
         if use_fused_kernels:
             temperature_value = _resolve_fused_temperature(temperature)
 
@@ -1367,6 +1520,7 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 logits_processor_func=logits_processor_func,
                 batch=batch,
                 data_format=data_format,
+                closure_token_ids=list(closure_token_ids) if compute_closure else None,
             )
 
             response_attention_mask = None
@@ -1378,6 +1532,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
                 "loss_mask": loss_mask,
                 "response_attention_mask": response_attention_mask,
             }
+            if compute_closure:
+                logits_processor_args["closure_rows"] = _closure_row_indicator(batch)
 
             mtp_loss_normalization_factor = None
             if (
@@ -1435,6 +1591,8 @@ class MegatronEngineWithLMHead(MegatronEngine):
             # TODO(baiyan): How to support hybrid context parallel with dp_group,
             # now the dp_group is not used, so just leave it as is, but what if we need to use it?
             loss, metrics = loss_function(model_output=model_output, data=data, dp_group=self.get_data_parallel_group())
+            # Dense (bsz, anchors) tensor that only the loss reads; do not keep its graph.
+            model_output.pop("student_close_log_probs", None)
             # scale loss by num_micro_batch because megatron will scale loss
             # by n_micro_batch inside pp schedule
             scaled_loss = loss * data["num_micro_batch"]

@@ -1486,6 +1486,11 @@ class FSDPEngineWithLMHead(FSDPEngine):
                     is_unit_temperature=temperature_is_one,
                 )
 
+                if "closure_anchor_depths" in micro_batch.keys():
+                    model_output["student_close_log_probs"] = self._student_close_log_probs(
+                        logits, micro_batch
+                    )
+
                 if calculate_entropy:
                     if not self.engine_config.entropy_checkpointing:
                         if self.engine_config.entropy_from_logits_with_chunking:
@@ -1551,6 +1556,42 @@ class FSDPEngineWithLMHead(FSDPEngine):
             model_output["sum_pi_squared"] = sum_pi_squared
 
         return model_output
+
+    def _student_close_log_probs(self, logits: torch.Tensor, micro_batch: TensorDict) -> torch.Tensor:
+        """Log-prob of the closure token at each sparse on-policy prefix.
+
+        ``logits`` is the dense ``(batch, seq, vocab)`` tensor before it is
+        narrowed to the unpadded response. Anchor depths are response offsets.
+        """
+        anchor_depths = micro_batch["closure_anchor_depths"]
+        anchor_mask = micro_batch["closure_anchor_mask"]
+        if getattr(anchor_depths, "is_nested", False):
+            anchor_depths = anchor_depths.to_padded_tensor(-1)
+        if getattr(anchor_mask, "is_nested", False):
+            anchor_mask = anchor_mask.to_padded_tensor(False)
+        anchor_depths = anchor_depths.to(device=logits.device, dtype=torch.long)
+        anchor_mask = anchor_mask.to(device=logits.device, dtype=torch.bool)
+        input_ids = micro_batch["input_ids"]
+        total_lengths = input_ids.offsets().diff().to(logits.device)
+        response_lengths = micro_batch["responses"].offsets().diff().to(logits.device)
+        prompt_lengths = total_lengths - response_lengths
+        source_positions = prompt_lengths.unsqueeze(1) + anchor_depths - 1
+        valid = (
+            anchor_mask
+            & (anchor_depths >= 0)
+            & (anchor_depths < response_lengths.unsqueeze(1))
+            & (source_positions >= 0)
+            & (source_positions < total_lengths.unsqueeze(1))
+        )
+        safe_positions = source_positions.clamp(min=0, max=logits.shape[1] - 1)
+        batch_index = torch.arange(logits.shape[0], device=logits.device).unsqueeze(1)
+        anchor_logits = logits[batch_index, safe_positions]
+        closure_ids = tu.get_non_tensor_data(data=micro_batch, key="closure_token_ids", default=[101])
+        closure_ids = torch.as_tensor(closure_ids, device=logits.device, dtype=torch.long)
+        close_log_mass = torch.logsumexp(anchor_logits.index_select(-1, closure_ids), dim=-1) - torch.logsumexp(
+            anchor_logits, dim=-1
+        )
+        return torch.where(valid, close_log_mass, torch.full_like(close_log_mass, float("nan")))
 
     def forward_step(self, micro_batch: TensorDict, loss_function, forward_only):
         device_name = get_device_name()

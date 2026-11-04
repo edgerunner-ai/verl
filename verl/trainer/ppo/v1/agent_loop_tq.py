@@ -168,6 +168,13 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             validate=validate,
             sample_kwargs=kwargs,
         )
+        await self._compute_teacher_close_probes(
+            final_output,
+            prompt_ids=final_output.prompt_ids,
+            response_ids=final_output.response_ids,
+            validate=validate,
+            sample_kwargs=kwargs,
+        )
 
         if final_output.reward_score is not None:
             for output in outputs[:-1]:

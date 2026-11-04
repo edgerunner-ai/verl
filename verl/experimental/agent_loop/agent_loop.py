@@ -155,6 +155,15 @@ class AgentLoopOutput(BaseModel):
             output["teacher_ids"] = teacher_ids
         if teacher_logprobs is not None:
             output["teacher_logprobs"] = teacher_logprobs
+        for key in (
+            "closure_anchor_depths",
+            "closure_anchor_mask",
+            "teacher_close_log_probs",
+            "closure_trace_has_close",
+        ):
+            value = extra_fields.pop(key, None)
+            if value is not None:
+                output[key] = value
         return output
 
 
@@ -1056,6 +1065,93 @@ class AgentLoopWorker:
                 )
             output.extra_fields["teacher_ids"] = teacher_ids
             output.extra_fields["teacher_logprobs"] = teacher_logprobs
+
+    async def _compute_teacher_close_probes(
+        self,
+        output: AgentLoopOutput,
+        prompt_ids: list[int],
+        response_ids: list[int],
+        validate: bool,
+        sample_kwargs: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Score the closure token at sparse unchanged student prefixes."""
+        closure_cfg = self.config.distillation.get("closure_aware", None)
+        if not self.distillation_enabled or validate or not closure_cfg or not closure_cfg.get("enabled", False):
+            return
+
+        token_ids = [int(token) for token in closure_cfg.get("closure_token_ids", [101])]
+        if len(token_ids) != 1:
+            raise NotImplementedError("closure probes support exactly one closure token")
+        close_token_id = token_ids[0]
+        maximum = int(closure_cfg.get("max_anchors_per_sequence", 4))
+        close_positions = [index for index, token_id in enumerate(response_ids) if int(token_id) == close_token_id]
+        output.extra_fields["closure_trace_has_close"] = torch.tensor(bool(close_positions), dtype=torch.bool)
+        candidates: list[int] = []
+        if close_positions:
+            close_position = close_positions[0]
+            candidates.extend(
+                close_position - int(offset)
+                for offset in closure_cfg.get("anchor_offsets_before_observed_close", [128, 32, 0])
+            )
+        else:
+            candidates.extend(
+                len(response_ids) - int(offset)
+                for offset in closure_cfg.get("anchor_offsets_from_end_for_no_close", [512, 128])
+            )
+        candidates.extend(int(depth) for depth in closure_cfg.get("anchor_depths", [128, 512, 1024, 2048]))
+        depths = []
+        for depth in candidates:
+            if 0 <= depth < len(response_ids) and depth not in depths:
+                depths.append(depth)
+            if len(depths) == maximum:
+                break
+
+        anchor_depths = torch.full((maximum,), -1, dtype=torch.int64)
+        anchor_mask = torch.zeros(maximum, dtype=torch.bool)
+        teacher_close = torch.full((maximum,), float("nan"), dtype=torch.float32)
+        if not depths:
+            output.extra_fields["closure_anchor_depths"] = anchor_depths
+            output.extra_fields["closure_anchor_mask"] = anchor_mask
+            output.extra_fields["teacher_close_log_probs"] = teacher_close
+            return
+
+        routing_key = None
+        if sample_kwargs is not None:
+            routing_value = sample_kwargs.get(self.teacher_key)
+            if routing_value is not None:
+                routing_key = routing_value.item() if hasattr(routing_value, "item") else routing_value
+        system_prompt = self._get_teacher_system_prompt(routing_key)
+
+        async def score_depth(depth: int) -> float:
+            synthetic_response = list(response_ids[:depth]) + [close_token_id]
+            sequence_ids = list(prompt_ids) + synthetic_response
+            if system_prompt is not None:
+                sequence_ids, _ = self._build_teacher_sequence_with_system(
+                    output=output,
+                    sample_kwargs=sample_kwargs,
+                    response_ids=synthetic_response,
+                    system_prompt=system_prompt,
+                )
+            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+                sequence_ids=sequence_ids,
+                multi_modal_data=output.multi_modal_data,
+                mm_processor_kwargs=output.mm_processor_kwargs,
+                routing_key=routing_key,
+            )
+            # The teacher helper appends one generated dummy position. The
+            # synthetic close token is the penultimate row.
+            if int(teacher_ids[-2].reshape(-1)[0]) != close_token_id:
+                raise RuntimeError("teacher closure probe token alignment failed")
+            return float(teacher_logprobs[-2].reshape(-1)[0])
+
+        scores = await asyncio.gather(*(score_depth(depth) for depth in depths))
+        count = len(depths)
+        anchor_depths[:count] = torch.tensor(depths, dtype=torch.int64)
+        anchor_mask[:count] = True
+        teacher_close[:count] = torch.tensor(scores, dtype=torch.float32)
+        output.extra_fields["closure_anchor_depths"] = anchor_depths
+        output.extra_fields["closure_anchor_mask"] = anchor_mask
+        output.extra_fields["teacher_close_log_probs"] = teacher_close
 
     def _get_teacher_system_prompt(self, routing_key: Optional[str]) -> Optional[str]:
         from verl.experimental.teacher_loop.teacher_manager import resolve_teacher_system_prompt_for_sample

@@ -12,10 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
 import torch
+
+logger = logging.getLogger(__name__)
 from tensordict import TensorDict
 
 from verl.base_config import BaseConfig
@@ -114,6 +117,15 @@ def compute_distillation_loss_range(
         distillation_losses_response = distillation_losses[response_mask.bool().to_padded_tensor(False)]
     else:
         distillation_losses_response = distillation_losses[response_mask.bool()]
+    # A micro-batch can have no valid response tokens after rejection sampling.
+    # min/max on a 0-element tensor raises; report zeros instead of killing the step.
+    if distillation_losses_response.numel() == 0:
+        logger.warning("distillation loss range skipped: response_mask selected no tokens")
+        zero = distillation_losses.detach().new_zeros(())
+        return {
+            "distillation/loss_min": Metric(AggregationType.MIN, zero),
+            "distillation/loss_max": Metric(AggregationType.MAX, zero),
+        }
     return {
         "distillation/loss_min": Metric(AggregationType.MIN, distillation_losses_response.min()),
         "distillation/loss_max": Metric(AggregationType.MAX, distillation_losses_response.max()),
@@ -296,6 +308,8 @@ def distillation_loss(
         if response_mask.is_nested:
             response_mask = response_mask.to_padded_tensor(False)
         rollout_is_weights = data.get("rollout_is_weights", None)
+        if rollout_is_weights is not None and getattr(rollout_is_weights, "is_nested", False):
+            rollout_is_weights = rollout_is_weights.to_padded_tensor(0.0)
         distillation_loss, pg_metrics = policy_loss_fn(
             old_log_prob=old_log_prob,
             log_prob=log_prob,
@@ -305,6 +319,31 @@ def distillation_loss(
             config=loss_config,
             rollout_is_weights=rollout_is_weights,
         )
+        if loss_config.k3_add_pathwise_loss:
+            if loss_config.loss_mode not in ("k3", "low_var_kl"):
+                raise ValueError("k3_add_pathwise_loss requires loss_mode k3/low_var_kl")
+            if loss_config.policy_loss_mode != "vanilla":
+                raise ValueError("clamp-consistent K3 correction requires policy_loss_mode=vanilla")
+            teacher_log_prob = no_padding_2_padding(data["teacher_logprobs"], data).squeeze(-1)
+            target_k1 = log_prob - teacher_log_prob
+            if loss_config.loss_max_clamp is not None:
+                target_k1 = target_k1.clamp(min=-loss_config.loss_max_clamp, max=loss_config.loss_max_clamp)
+            # Detached K3 contributes `distillation_losses` as its score
+            # coefficient. The residual makes the sum equal target_k1,
+            # including where the clamp saturates.
+            correction_loss_mat = (target_k1.detach() - distillation_losses.detach()) * log_prob
+            if rollout_is_weights is not None:
+                correction_loss_mat = correction_loss_mat * rollout_is_weights.detach()
+            correction_loss = agg_loss(
+                loss_mat=correction_loss_mat,
+                loss_mask=response_mask,
+                loss_agg_mode=loss_agg_mode,
+                **config.global_batch_info,
+            )
+            distillation_loss = distillation_loss + correction_loss
+            distillation_metrics["distillation/k3_clamp_correction_loss"] = Metric(
+                value=correction_loss, aggregation=AggregationType.SUM
+            )
         pg_metrics = {f"distillation/{k[len('actor/') :]}": v for k, v in pg_metrics.items()}
         distillation_metrics.update(pg_metrics)
     else:
@@ -318,7 +357,108 @@ def distillation_loss(
             **config.global_batch_info,
         )
 
+    closure_cfg = distillation_config.closure_aware
+    if closure_cfg.get("enabled", False) and "student_close_log_probs" in model_output:
+        distillation_loss, closure_metrics = _closure_proposal_loss(
+            config=config,
+            closure_cfg=closure_cfg,
+            model_output=model_output,
+            data=data,
+            distillation_loss=distillation_loss,
+        )
+        distillation_metrics.update(closure_metrics)
+
     return distillation_loss, distillation_metrics
+
+
+def _closure_proposal_loss(
+    config: ActorConfig,
+    closure_cfg,
+    model_output: dict,
+    data: TensorDict,
+    distillation_loss: torch.Tensor,
+) -> tuple[torch.Tensor, dict[str, Any]]:
+    """Importance-weighted proposal estimate of -lambda * grad p(close | prefix)."""
+    student_close = model_output["student_close_log_probs"]
+    teacher_close = data["teacher_close_log_probs"]
+    anchor_mask = data["closure_anchor_mask"]
+    anchor_depths = data["closure_anchor_depths"]
+    if getattr(teacher_close, "is_nested", False):
+        teacher_close = teacher_close.to_padded_tensor(float("nan"))
+    if getattr(anchor_mask, "is_nested", False):
+        anchor_mask = anchor_mask.to_padded_tensor(False)
+    if getattr(anchor_depths, "is_nested", False):
+        anchor_depths = anchor_depths.to_padded_tensor(-1)
+    teacher_close = teacher_close.to(student_close.device)
+    anchor_mask = anchor_mask.to(student_close.device).bool()
+    anchor_depths = anchor_depths.to(student_close.device).long()
+    if (
+        student_close.shape != teacher_close.shape
+        or student_close.shape != anchor_mask.shape
+        or student_close.shape != anchor_depths.shape
+    ):
+        raise RuntimeError("closure probe tensor shapes differ")
+    finite = torch.isfinite(student_close) & torch.isfinite(teacher_close)
+    valid = anchor_mask & finite
+    student_probability = torch.where(finite, student_close.exp(), torch.zeros_like(student_close))
+    teacher_probability = torch.where(finite, teacher_close.exp(), torch.zeros_like(teacher_close))
+    eligible = valid & (teacher_probability >= closure_cfg.get("teacher_min_probability", 1e-6))
+    active = eligible & (student_probability < closure_cfg.get("target_ratio", 0.5) * teacher_probability)
+    proposal_probability = (
+        (1.0 - closure_cfg.get("proposal_rate", 0.25)) * student_probability + closure_cfg.get("proposal_rate", 0.25)
+    ).clamp(max=1.0)
+    sampled_close = torch.rand_like(proposal_probability) < proposal_probability.detach()
+    proposal_weight = (student_probability / proposal_probability.clamp_min(1e-12)).detach()
+    coefficient = (
+        proposal_weight * sampled_close.to(proposal_weight.dtype) * active.to(proposal_weight.dtype)
+    ).detach()
+    constraint_weight = closure_cfg.get("constraint_weight", 0.0)
+    closure_loss_mat = (-constraint_weight * coefficient) * student_close.nan_to_num()
+    if valid.any():
+        closure_constraint_loss = agg_loss(
+            loss_mat=closure_loss_mat,
+            loss_mask=valid,
+            loss_agg_mode="seq-mean-token-mean",
+            **config.global_batch_info,
+        )
+    else:
+        closure_constraint_loss = student_close.nan_to_num().sum() * 0.0
+    distillation_loss = distillation_loss + closure_constraint_loss
+
+    opportunity_weight = teacher_probability * eligible.to(teacher_probability.dtype)
+    required = closure_cfg.get("target_ratio", 0.5) * teacher_probability
+    covered = torch.minimum(
+        student_probability / required.clamp_min(1e-12),
+        torch.ones_like(student_probability),
+    )
+    per_sequence_mass = opportunity_weight.sum(dim=-1)
+    per_sequence_coverage = torch.where(
+        per_sequence_mass > 0,
+        (opportunity_weight * covered).sum(dim=-1) / per_sequence_mass.clamp_min(1e-12),
+        torch.ones_like(per_sequence_mass),
+    )
+    has_opportunity = per_sequence_mass > 0
+    valid_count = valid.sum().clamp_min(1)
+    coverage_mean = (
+        per_sequence_coverage[has_opportunity].mean()
+        if has_opportunity.any()
+        else per_sequence_coverage.new_tensor(1.0)
+    )
+    metrics = {
+        "distillation/closure_constraint_loss": Metric(
+            value=closure_constraint_loss.detach(), aggregation=AggregationType.SUM
+        ),
+        "distillation/closure_coverage": Metric(value=coverage_mean.detach(), aggregation=AggregationType.MEAN),
+        "distillation/closure_teacher_probability": Metric(
+            value=(teacher_probability * valid).sum().detach() / valid_count,
+            aggregation=AggregationType.MEAN,
+        ),
+        "distillation/closure_student_probability": Metric(
+            value=(student_probability * valid).sum().detach() / valid_count,
+            aggregation=AggregationType.MEAN,
+        ),
+    }
+    return distillation_loss, metrics
 
 
 @register_distillation_loss(DistillationLossSettings(names=["forward_kl_topk"], use_topk=True))  # type: ignore[arg-type]
@@ -418,7 +558,9 @@ def compute_distillation_loss_reverse_kl_estimator(
         logprob=student_log_probs, ref_logprob=teacher_log_probs, kl_penalty=loss_config.loss_mode
     )
     # Since k1 can be negative, log the mean absolute loss.
+    selected_abs = distillation_losses[response_mask_bool].abs()
+    abs_loss = selected_abs.mean() if selected_abs.numel() else distillation_losses.detach().new_zeros(())
     metrics = {
-        "distillation/abs_loss": Metric(AggregationType.MEAN, distillation_losses[response_mask_bool].abs().mean()),
+        "distillation/abs_loss": Metric(AggregationType.MEAN, abs_loss),
     }
     return distillation_losses, metrics
