@@ -110,6 +110,17 @@ def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple
     return addr, str(port)
 
 
+def _pool_node_resources() -> dict[str, str]:
+    """Pool name -> custom Ray node resource its bundles must land on.
+
+    Read from VERL_POOL_NODE_RESOURCE as "pool=resource[,pool=resource]". The launcher
+    sets it, with the resource advertised only on non-head nodes, to keep the trainer
+    off the Ray head node.
+    """
+    spec = os.environ.get("VERL_POOL_NODE_RESOURCE", "")
+    return dict(item.split("=", 1) for item in spec.split(",") if "=" in item)
+
+
 class RayResourcePool(ResourcePool):
     def __init__(
         self,
@@ -148,6 +159,9 @@ class RayResourcePool(ResourcePool):
             bundle[device_name] = 1
             if self.accelerator_type is not None:
                 bundle[self.accelerator_type] = 1e-4
+        node_resource = _pool_node_resources().get(self.name_prefix)
+        if node_resource is not None:
+            bundle[node_resource] = 1
         pg_scheme = [[bundle.copy() for _ in range(process_count)] for process_count in self._store]
 
         lifetime = "detached" if self.detached else None
@@ -214,6 +228,12 @@ class ResourcePoolManager:
             self.resource_pool_dict[resource_pool_name] = resource_pool
 
         self._check_resource_available()
+        # A pool pinned to a node resource reserves its nodes before any other pool
+        # does; otherwise an unpinned pool could take the nodes it needs and leave
+        # its placement groups pending forever.
+        for resource_pool_name in _pool_node_resources():
+            if resource_pool_name in self.resource_pool_dict:
+                self.resource_pool_dict[resource_pool_name].get_placement_groups()
 
     def get_resource_pool(self, role) -> RayResourcePool:
         """Get the resource pool of the worker_cls"""
