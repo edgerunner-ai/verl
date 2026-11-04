@@ -39,6 +39,21 @@ _PACKED_SEQ_PARAMS_INIT_PARAMS = inspect.signature(PackedSeqParams.__init__).par
 _PACKED_SEQ_PARAMS_HAS_CP_PARTITION_MODE = "cp_partition_mode" in _PACKED_SEQ_PARAMS_INIT_PARAMS or any(
     p.kind is inspect.Parameter.VAR_KEYWORD for p in _PACKED_SEQ_PARAMS_INIT_PARAMS.values()
 )
+_PACKED_SEQ_PARAMS_HAS_TOTAL_TOKENS = "total_tokens" in _PACKED_SEQ_PARAMS_INIT_PARAMS
+
+
+def _mamba_seq_idx_args(cp_size: int, total_tokens: int) -> dict:
+    """PackedSeqParams kwargs that let Mamba layers reset state between packed sequences.
+
+    PackedSeqParams only builds ``seq_idx`` when ``total_tokens`` is set. Without it the
+    Mamba conv1d and SSM scan run across sequence boundaries, so every sequence after the
+    first in a packed micro-batch starts from the previous sequence's state. Under context
+    parallelism the Mamba mixer re-shards the sequence dimension, so this is limited to
+    cp_size == 1, where the local THD buffer is the whole packed batch.
+    """
+    if cp_size > 1 or not _PACKED_SEQ_PARAMS_HAS_TOTAL_TOKENS:
+        return {}
+    return {"total_tokens": total_tokens}
 
 
 def _packed_seq_params_supports(field_name: str) -> bool:
@@ -144,6 +159,7 @@ def preprocess_packed_seqs(
         max_seqlen_kv=max_seqlen_in_batch,
         cu_seqlens_q_padded=cu_seqlens_padded,
         cu_seqlens_kv_padded=cu_seqlens_padded,
+        **_mamba_seq_idx_args(cp_size, sum(seqlens_in_batch_padded_cpu)),
     )
     if pre_process:
         return input_ids_rmpad.unsqueeze(0), packed_seq_params
@@ -557,6 +573,7 @@ def preprocess_thd_engine(
         cu_seqlens_q_padded=cu_seqlens_padded,
         cu_seqlens_kv_padded=cu_seqlens_padded,
         **extra_packed_args,
+        **_mamba_seq_idx_args(cp_size, sum(seqlens_in_batch_padded_cpu)),
     )
     if pre_process:
         return input_ids_rmpad.unsqueeze(0), packed_seq_params, position_ids_rmpad.unsqueeze(0)
