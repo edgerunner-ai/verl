@@ -214,7 +214,10 @@ def distillation_ppo_loss(
     else:
         policy_loss, policy_metrics = ppo_loss(config, model_output, data, dp_group)
         if not distillation_loss_config.use_task_rewards:
-            policy_loss = 0.0
+            # ppo_loss's pg term trains on task rewards, which this run does not use, and
+            # dropping it also dropped actor.use_kl_loss. Keep that KL to the reference
+            # policy (the student without its adapter, for LoRA) so it can anchor the student.
+            policy_loss = _reference_kl_loss(config, model_output, data) if config.use_kl_loss else 0.0
 
     # Combine distillation with policy loss
     policy_metrics.update(distill_metrics)
@@ -225,6 +228,22 @@ def distillation_ppo_loss(
     policy_metrics["distillation/loss"] = Metric(value=distill_loss, aggregation=AggregationType.SUM)
 
     return policy_loss, policy_metrics
+
+
+def _reference_kl_loss(config: ActorConfig, model_output: dict, data: TensorDict) -> torch.Tensor:
+    """actor.kl_loss_coef * KL(student || reference) over response tokens, as ppo_loss adds it."""
+    log_prob = no_padding_2_padding(model_output["log_probs"], data)
+    ref_log_prob = data["ref_log_prob"]
+    if ref_log_prob.is_nested:
+        ref_log_prob = ref_log_prob.to_padded_tensor(0.0)
+    response_mask = data["response_mask"]
+    if response_mask.is_nested:
+        response_mask = response_mask.to_padded_tensor(False)
+    kld = kl_penalty(logprob=log_prob, ref_logprob=ref_log_prob, kl_penalty=config.kl_loss_type)
+    kl_loss = agg_loss(
+        loss_mat=kld, loss_mask=response_mask.to(bool), loss_agg_mode=config.loss_agg_mode, **config.global_batch_info
+    )
+    return kl_loss * config.kl_loss_coef
 
 
 def distillation_loss(
