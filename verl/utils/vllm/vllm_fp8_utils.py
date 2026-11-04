@@ -99,7 +99,7 @@ _FP8_LIVE_ATTR = "_verl_fp8_live_params"
 # scale is named ``w13_weight_scale_inv`` under block quant and
 # ``w13_weight_scale`` otherwise (``self.weight_scale_name``), so both spellings
 # are listed; only the names a layer actually has get recorded.
-_FP8_LINEAR_PARAM_NAMES = ("weight", "weight_scale_inv", "weight_scale")
+_FP8_LINEAR_PARAM_NAMES = ("weight", "weight_scale_inv", "weight_scale", "input_scale")
 _FP8_MOE_PARAM_NAMES = (
     "w13_weight",
     "w2_weight",
@@ -107,6 +107,8 @@ _FP8_MOE_PARAM_NAMES = (
     "w2_weight_scale_inv",
     "w13_weight_scale",
     "w2_weight_scale",
+    "w13_input_scale",
+    "w2_input_scale",
 )
 _FP8_REFIT_PARAM_NAMES = (*_FP8_LINEAR_PARAM_NAMES, *_FP8_MOE_PARAM_NAMES)
 
@@ -267,7 +269,7 @@ def stage_fp8_params_for_loading(model):
 
     # A zero here means no layer ever recorded a pristine layout, so the
     # post-processing hook never ran and the refit is unprotected.
-    logger.info("Staged %d FP8 layers for refit", len(staged_layers))
+    logger.warning("Staged %d FP8 layers for refit", len(staged_layers))
     return staged_layers
 
 
@@ -425,6 +427,135 @@ def process_weights_after_loading_moe_for_vllm14(self, layer) -> None:
             )
 
 
+# FlashInfer's per-tensor MoE kernel reads these off the quant config captured
+# when the CUDA graph was recorded. ``_setup_kernel`` builds a new config on
+# every refit, so the graph keeps the dummy scales from engine init unless the
+# new values are copied into that original storage.
+_MOE_SCALE_SLOTS = (
+    ("g1_alphas", "_w1", "alpha_or_gscale"),
+    ("g2_alphas", "_w2", "alpha_or_gscale"),
+    ("a1_scale", "_a1", "scale"),
+    ("a2_scale", "_a2", "scale"),
+    ("a1_gscale", "_a1", "alpha_or_gscale"),
+    ("a2_gscale", "_a2", "alpha_or_gscale"),
+    ("w1_scale", "_w1", "scale"),
+    ("w2_scale", "_w2", "scale"),
+)
+_logged_moe_method_id = None
+
+
+def _moe_kernel_quant_config(method):
+    kernel = getattr(method, "moe_kernel", None)
+    experts = getattr(kernel, "fused_experts", None)
+    if experts is None:
+        return None
+    return getattr(experts, "quant_config", None)
+
+
+def _tensor_range(tensor) -> str:
+    if not isinstance(tensor, torch.Tensor) or tensor.numel() == 0:
+        return "missing"
+    flat = tensor.detach().float().reshape(-1)
+    return f"[{float(flat.min()):.3e},{float(flat.max()):.3e}]"
+
+
+def _log_moe_scales(method, layer, bufs, copied: int) -> None:
+    global _logged_moe_method_id
+    if _logged_moe_method_id is None:
+        _logged_moe_method_id = id(method)
+    if id(method) != _logged_moe_method_id:
+        return
+    logger.warning(
+        "ModelOpt FP8 MoE scales (%s): g1=%s a1=%s w1=%s copied=%d",
+        getattr(method, "fp8_backend", "?"),
+        _tensor_range(bufs.get("g1_alphas")),
+        _tensor_range(getattr(layer, "w13_input_scale", None)),
+        _tensor_range(getattr(layer, "w13_weight_scale", None)),
+        copied,
+    )
+
+
+def _refresh_captured_moe_scales(method, layer) -> None:
+    """Write this refit's MoE scales into the tensors the CUDA graph captured."""
+    cfg = _moe_kernel_quant_config(method)
+    if cfg is None:
+        return
+    stable = getattr(method, "_verl_fp8_scale_bufs", None)
+    if stable is None:
+        bufs = {}
+        for name, desc_name, field in _MOE_SCALE_SLOTS:
+            desc = getattr(cfg, desc_name, None)
+            tensor = getattr(desc, field, None) if desc is not None else None
+            if isinstance(tensor, torch.Tensor):
+                bufs[name] = tensor
+        method._verl_fp8_scale_bufs = bufs
+        _log_moe_scales(method, layer, bufs, 0)
+        return
+
+    copied = 0
+    for name, desc_name, field in _MOE_SCALE_SLOTS:
+        dst = stable.get(name)
+        desc = getattr(cfg, desc_name, None)
+        if desc is None or not isinstance(dst, torch.Tensor):
+            continue
+        src = getattr(desc, field, None)
+        if not isinstance(src, torch.Tensor) or src.data_ptr() == dst.data_ptr():
+            continue
+        if src.shape != dst.shape or src.dtype != dst.dtype:
+            logger.warning(
+                "FP8 MoE scale %s changed from %s %s to %s %s; CUDA graph buffer left unchanged",
+                name,
+                tuple(dst.shape),
+                dst.dtype,
+                tuple(src.shape),
+                src.dtype,
+            )
+            continue
+        dst.copy_(src)
+        setattr(desc, field, dst)
+        copied += 1
+    for name in ("g1_alphas", "g2_alphas"):
+        dst = stable.get(name)
+        if isinstance(dst, torch.nn.Parameter):
+            setattr(layer, name, dst)
+    _log_moe_scales(method, layer, stable, copied)
+
+
+def _make_modelopt_process_weights_after_loading(original_fn):
+    """Same refit contract as the block-FP8 hook, for ModelOpt per-tensor FP8.
+
+    ModelOpt rebinds ``replace_parameter`` inside its own module, so the patch
+    on the block-FP8 module does not see those calls.
+    """
+
+    def _patched_process_weights_after_loading(self, layer) -> None:
+        old_params = dict(layer.named_parameters(recurse=False))
+        # A scale still at the create_weights sentinel means the BF16 checkpoint
+        # never supplied one. Static FP8 kernels then quantize activations by
+        # that sentinel. The load-time quantizer is supposed to fill these first.
+        for name, param in old_params.items():
+            if "scale" not in name or not isinstance(param, torch.Tensor):
+                continue
+            missing = param.data <= 0
+            if bool(missing.any()):
+                logger.warning(
+                    "ModelOpt scale %s on %s was unset; replacing non-positive entries with 1",
+                    name,
+                    type(layer).__name__,
+                )
+                param.data.masked_fill_(missing, 1.0)
+        _record_pristine_fp8_layout(layer, old_params)
+        with patch(
+            "vllm.model_executor.layers.quantization.modelopt.replace_parameter",
+            replace_parameter_preserve_subclass,
+        ):
+            original_fn(self, layer)
+        _restore_layer_param_subclass_attrs(layer, old_params)
+        _refresh_captured_moe_scales(self, layer)
+
+    return _patched_process_weights_after_loading
+
+
 def build_fp8_method_patchers(vllm_version):
     """Patchers that make the FP8 quant methods survive a refit, not yet started.
 
@@ -442,11 +573,23 @@ def build_fp8_method_patchers(vllm_version):
             Fp8LinearMethod,
             Fp8MoEMethod,
         )
+        from vllm.model_executor.layers.quantization.modelopt import (
+            ModelOptFp8LinearMethod,
+            ModelOptFp8MoEMethod,
+        )
 
         wrap = _make_process_weights_after_loading_for_vllm20
         return [
             patch(linear_path, wrap(Fp8LinearMethod.process_weights_after_loading)),
             patch(moe_path, wrap(Fp8MoEMethod.process_weights_after_loading)),
+            patch(
+                "vllm.model_executor.layers.quantization.modelopt.ModelOptFp8LinearMethod.process_weights_after_loading",
+                _make_modelopt_process_weights_after_loading(ModelOptFp8LinearMethod.process_weights_after_loading),
+            ),
+            patch(
+                "vllm.model_executor.layers.quantization.modelopt.ModelOptFp8MoEMethod.process_weights_after_loading",
+                _make_modelopt_process_weights_after_loading(ModelOptFp8MoEMethod.process_weights_after_loading),
+            ),
         ]
 
     return [

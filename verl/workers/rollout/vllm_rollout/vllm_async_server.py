@@ -96,6 +96,75 @@ logger = logging.getLogger(__file__)
 logger.setLevel(logging.INFO)
 
 
+def _nemotron_modelopt_fp8_config(hf_config) -> dict | None:
+    """ModelOpt per-tensor FP8 config matching the published Nemotron Super FP8 export.
+
+    Attention layers, Mamba convs, LatentMoE projections, MTP, and the lm_head
+    stay in BF16. Expert and shared-expert linears, and the Mamba in/out
+    projections, are FP8. Block-128 cannot represent the shared expert at TP=8.
+    """
+    pattern = getattr(hf_config, "hybrid_override_pattern", None) or ""
+    if "E" not in pattern or "M" not in pattern:
+        return None
+    ignore = ["lm_head", "mtp*"]
+    for index, kind in enumerate(pattern):
+        if kind == "*":
+            ignore.append(f"backbone.layers.{index}.*")
+        elif kind == "M":
+            ignore.append(f"backbone.layers.{index}.mixer.conv1d")
+        elif kind == "E":
+            ignore.append(f"backbone.layers.{index}.mixer.fc1_latent_proj")
+            ignore.append(f"backbone.layers.{index}.mixer.fc2_latent_proj")
+    return {
+        "quant_method": "modelopt",
+        "quant_algo": "FP8",
+        "kv_cache_scheme": {"dynamic": False, "num_bits": 8, "type": "float"},
+        "producer": {"name": "modelopt", "version": "0.41.0"},
+        "ignore": ignore,
+        "config_groups": {
+            "group_0": {
+                "input_activations": {"dynamic": False, "num_bits": 8, "type": "float"},
+                "weights": {"dynamic": False, "num_bits": 8, "type": "float"},
+                "targets": ["Linear"],
+            }
+        },
+    }
+
+
+def _nemotron_block_fp8_config(hf_config) -> dict | None:
+    """Block-128 FP8 for the same Nemotron layers the ModelOpt export quantizes.
+
+    Shared-expert shards (672) and routed-expert shards (336) are not multiples
+    of 128. ``VERL_FP8_BLOCKWISE`` pads those shards once per step so the
+    native block kernel can run. Attention, Mamba conv, and latent projections
+    stay BF16. Match mode is substring because these prefixes are not full
+    module names.
+    """
+    pattern = getattr(hf_config, "hybrid_override_pattern", None) or ""
+    if "E" not in pattern or "M" not in pattern:
+        return None
+    ignored = ["lm_head", "mtp"]
+    for index, kind in enumerate(pattern):
+        if kind == "*":
+            ignored.append(f"layers.{index}.")
+        elif kind == "M":
+            ignored.append(f"layers.{index}.mixer.conv1d")
+            # in_proj is five fused partitions. The dt heads are 128 wide,
+            # so each TP shard is 16 and cannot be a 128-block without
+            # rewriting the fused loader. Leave that projection in BF16.
+            ignored.append(f"layers.{index}.mixer.in_proj")
+        elif kind == "E":
+            ignored.append(f"layers.{index}.mixer.fc1_latent_proj")
+            ignored.append(f"layers.{index}.mixer.fc2_latent_proj")
+    return {
+        "activation_scheme": "dynamic",
+        "fmt": "e4m3",
+        "quant_method": "fp8",
+        "weight_block_size": [128, 128],
+        "ignored_layers": ignored,
+    }
+
+
 class vLLMHttpServer:
     """vLLM http server in single node, this is equivalent to launch server with command line:
     ```
@@ -1288,17 +1357,41 @@ class vLLMHttpServer:
                 raise ValueError(f"Currently only support {_SUPPORTED_QUANTIZATION} quantization, got: {quantization}")
 
             if quantization == "fp8":
+                if os.environ.get("VERL_FP8_BLOCKWISE", "0") == "1":
+                    block_fp8 = _nemotron_block_fp8_config(self.model_config.hf_config)
+                    if block_fp8 is not None:
+                        hf_overrides["quantization_config"] = block_fp8
+                        apply_vllm_quant_patches()
+                        os.environ["VERL_VLLM_FP8_QUANT_ENABLED"] = "1"
+                        logger.info(
+                            "Nemotron block-128 FP8 rollout: padding TP shards "
+                            "to a multiple of 128"
+                        )
+                        return None, hf_overrides
+
+                modelopt_fp8 = _nemotron_modelopt_fp8_config(self.model_config.hf_config)
+                if modelopt_fp8 is not None:
+                    # Nemotron's published FP8 checkpoint is ModelOpt per-tensor
+                    # FP8, not block-128. Attention, latent projections, Mamba
+                    # convs, MTP, and lm_head stay BF16. Passing --quantization
+                    # fp8 would select the block recipe instead.
+                    hf_overrides["quantization_config"] = modelopt_fp8
+                    apply_vllm_quant_patches()
+                    os.environ["VERL_VLLM_FP8_QUANT_ENABLED"] = "1"
+                    return None, hf_overrides
+
                 # Ignore MoE router layers for FP8 quantization
-                all_mlp_gate_layers = []
-                for layer in range(self.model_config.hf_config.num_hidden_layers):
-                    all_mlp_gate_layers.append(f"model.layers.{layer}.mlp.gate")
+                hf = self.model_config.hf_config
+                ignored_layers = []
+                for layer in range(hf.num_hidden_layers):
+                    ignored_layers.append(f"model.layers.{layer}.mlp.gate")
 
                 FP8_BLOCK_QUANT_KWARGS = {
                     "activation_scheme": "dynamic",
                     "fmt": "e4m3",
                     "quant_method": "fp8",
                     "weight_block_size": [128, 128],
-                    "ignored_layers": all_mlp_gate_layers,
+                    "ignored_layers": ignored_layers,
                 }
                 hf_overrides["quantization_config"] = dict(FP8_BLOCK_QUANT_KWARGS)
                 # Will remove the patch after vllm support on-the-fly quant for rollout natively.
