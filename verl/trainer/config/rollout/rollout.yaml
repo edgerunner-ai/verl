@@ -60,6 +60,10 @@ cudagraph_capture_sizes: null
 # Whether to free engine KVCache after generation.
 free_cache_engine: True
 
+# After the first full sync, later syncs send only LoRA attention tensors.
+# Sleep drops to level 1 so the frozen weights are restored, not discarded.
+attention_only_sync: False
+
 # TP size for rollout. Not effective for hf
 tensor_model_parallel_size: 2
 

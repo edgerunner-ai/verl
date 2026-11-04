@@ -782,8 +782,17 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         log_gpu_memory_usage("After resume weights", logger=logger)
 
         # 2. determine if we need a base weight sync (adapter path only)
+        # Sleep level 2 discards sampler weights, so a partial copy leaves
+        # experts empty (job 24361). attention_only_sync uses sleep level 1:
+        # the first sync is the full model, later syncs overlay attention
+        # onto the restored copy.
+        attention_only = bool(getattr(self.config.rollout, "attention_only_sync", False)) and self.base_sync_done
+        if attention_only:
+            logger.debug("Attention-only rollout sync; frozen weights stay from the restored copy")
+        else:
+            logger.warning("Full rollout weight sync")
         per_tensor_param, peft_config = self.actor.engine.get_per_tensor_param(
-            layered_summon=self.layered_summon, base_sync_done=True
+            layered_summon=self.layered_summon, base_sync_done=True, attention_only=attention_only
         )
 
         do_lora_base_sync = False

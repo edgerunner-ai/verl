@@ -290,6 +290,40 @@ def _attach_dcp_recorded_routes(losses_reduced: list[dict], layers_topk_idx: tor
         )
 
 
+_LORA_ATTENTION_EXPORT_SUFFIXES = (
+    "mixer.q_proj.weight",
+    "mixer.k_proj.weight",
+    "mixer.v_proj.weight",
+    "mixer.o_proj.weight",
+    "self_attention.linear_qkv.weight",
+    "self_attention.linear_proj.weight",
+)
+
+
+def is_lora_attention_export_name(*names: str) -> bool:
+    """True for attention projections LoRA actually updates.
+
+    Nemotron LoRA targets ``linear_qkv`` and ``linear_proj``. Experts, norms,
+    embeddings, and Mamba stay at the checkpoint values after the first sync,
+    so later rollout copies can skip them.
+    """
+    for name in names:
+        if not name or "experts" in name:
+            continue
+        if name.endswith(_LORA_ATTENTION_EXPORT_SUFFIXES):
+            return True
+    return False
+
+
+def _task_is_lora_attention(task) -> bool:
+    hf_names = getattr(task, "hf_param_names", ()) or ()
+    return is_lora_attention_export_name(
+        getattr(task, "global_param_name", ""),
+        getattr(task, "param_name", ""),
+        *hf_names,
+    )
+
+
 class MegatronEngine(BaseEngine):
     # mcore keeps model-parallel-local params resident and moves large host
     # buffers every step; pinning the whole delta snapshot set on top of that
@@ -1179,7 +1213,7 @@ class MegatronEngine(BaseEngine):
             self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
         return self._hf_export_tasks
 
-    def get_per_tensor_param(self, base_sync_done=False, **kwargs):
+    def get_per_tensor_param(self, base_sync_done=False, attention_only=False, **kwargs):
         peft_config = None
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
         adapter_only = base_sync_done and non_merge_lora_sync
@@ -1189,10 +1223,34 @@ class MegatronEngine(BaseEngine):
         load_megatron_model_to_gpu(self.module, load_grad=False, load_frozen_params=not adapter_only)
         if self.vanilla_bridge:
             per_tensor_param = self.bridge.export_weights(self.module)
+            if attention_only:
+                per_tensor_param = (
+                    (name, tensor) for name, tensor in per_tensor_param if is_lora_attention_export_name(name)
+                )
         elif adapter_only:
             per_tensor_param = self.bridge.export_adapter_weights(self.module)
         else:
             conversion_tasks = self._mbridge_export_tasks()
+            if attention_only and conversion_tasks:
+                kept = [task for task in conversion_tasks if task is not None and _task_is_lora_attention(task)]
+                logger.warning(
+                    "LoRA attention-only rollout sync: %d/%d export tasks", len(kept), len(conversion_tasks)
+                )
+                if kept:
+                    conversion_tasks = kept
+                else:
+                    sample = []
+                    for task in conversion_tasks:
+                        if task is None:
+                            continue
+                        sample.append(
+                            getattr(task, "param_name", None)
+                            or getattr(task, "global_param_name", None)
+                            or str(getattr(task, "hf_param_names", ()))
+                        )
+                        if len(sample) >= 8:
+                            break
+                    raise RuntimeError(f"attention-only sync matched no export tasks. sample={sample}")
             per_tensor_param = (
                 self.bridge.export_hf_weights(
                     self.module,

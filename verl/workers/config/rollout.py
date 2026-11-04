@@ -188,6 +188,10 @@ class RolloutConfig(BaseConfig):
     enforce_eager: bool = False
     cudagraph_capture_sizes: Optional[list] = None
     free_cache_engine: bool = True
+    # After the first full sync, send only LoRA attention tensors. Requires
+    # sleep level 1 so vLLM offloads the frozen weights and restores them
+    # before the partial update. Level 2 discards them.
+    attention_only_sync: bool = False
     data_parallel_size: int = 1
     expert_parallel_size: int = 1
     tensor_model_parallel_size: int = 2

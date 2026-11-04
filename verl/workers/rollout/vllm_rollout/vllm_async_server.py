@@ -1348,6 +1348,11 @@ class vLLMHttpServer:
         )
         if mtp_rollout_enabled or self.lora_as_adapter or is_torch_npu_available(check_device=False):
             return 1
+        # Attention-only sync overlays the changed tensors on the previous
+        # copy. Level 1 offloads that copy to CPU and restores it on wake.
+        # Level 2 discards it, so the overlay would leave experts empty.
+        if getattr(self.config, "attention_only_sync", False):
+            return 1
         return 2
 
     async def _sleep_hybrid(self):
