@@ -511,6 +511,18 @@ class MegatronEngine(BaseEngine):
             # the provider here rather than via override_transformer_config.
             if self.is_value_model and hasattr(provider, "share_embeddings_and_output_weights"):
                 provider_overrides["share_embeddings_and_output_weights"] = False
+            if not (self.model_config.mtp.enable and self.model_config.mtp.enable_train):
+                # check_mtp_config sets mtp_num_layers to None, but HybridModelProvider.finalize
+                # rebuilds one MTP depth whenever mtp_use_repeated_layer is still true and the
+                # HF MTP pattern is still set (Nemotron-H num_nextn_predict_layers). That MTP
+                # forward slices packed inputs on the ragged dim and crashes R3. Drop the
+                # pattern so finalize leaves MTP out of the hybrid stack. Rollout-only MTP
+                # (enable, not enable_train) stays on the sampler and out of this stack.
+                provider_overrides["mtp_num_layers"] = None
+                if hasattr(provider, "mtp_hybrid_override_pattern"):
+                    provider_overrides["mtp_hybrid_override_pattern"] = None
+                if hasattr(provider, "mtp_use_repeated_layer"):
+                    provider_overrides["mtp_use_repeated_layer"] = False
             if (
                 self.model_config.hf_config.model_type == "deepseek_v4"
                 and not self.model_config.mtp.enable
@@ -644,6 +656,9 @@ class MegatronEngine(BaseEngine):
                 allowed_mismatched_params = []
                 if self.is_value_model:
                     allowed_mismatched_params = ["output_layer.weight"]
+                # Megatron-FSDP stores A_log as a DTensor. MambaMixer.refresh_cache
+                # copies -exp(A_log) into a plain cache buffer and crashes on the mix.
+                _patch_mamba_dtensor_refresh_cache()
                 self.bridge.load_hf_weights(
                     module,
                     self._megatron_hf_src,
@@ -726,7 +741,7 @@ class MegatronEngine(BaseEngine):
 
         self._maybe_enable_fused_kernels()
 
-        if self.model_config.mtp.enable:
+        if self.model_config.mtp.enable and self.model_config.mtp.enable_train:
             patch_engine_mtp(self.module, self.model_config)
         elif (
             self.engine_config.forward_only
@@ -1104,7 +1119,11 @@ class MegatronEngine(BaseEngine):
             forward_only=forward_only,
         )
 
-        if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
+        if (
+            self.model_config.mtp.enable
+            and self.model_config.mtp.enable_train
+            and mpu.is_pipeline_last_stage(ignore_virtual=True)
+        ):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
             # because save_loss_to_tracker uses avg_group=DP+CP group.
             # Only collect metrics on the src rank afterward.
