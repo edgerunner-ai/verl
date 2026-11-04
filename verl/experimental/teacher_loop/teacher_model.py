@@ -75,6 +75,15 @@ class TeacherModelManager:
         gpus_per_node = self.distillation_config.n_gpus_per_node
         rollout_replica_class = get_rollout_replica_class(teacher_model_config.inference.name)
         rollout_config = teacher_model_config.inference
+        # Teachers never receive a weight sync. RolloutConfig defaults to
+        # load_format=dummy for the student sampler, and the vLLM server no
+        # longer upgrades dummy to auto outside hybrid mode, so a teacher
+        # without an explicit load_format would score with random weights.
+        if rollout_config.load_format == "dummy":
+            logger.warning(
+                "Teacher %r had load_format=dummy; loading weights from disk instead.", teacher_model_config.key
+            )
+            rollout_config.load_format = "auto"
         # Keep the model path unresolved until the rollout server actor is
         # placed. Each server backend converts this DictConfig to HFModelConfig
         # in its own process, so HDFS models are copied into that node's local
