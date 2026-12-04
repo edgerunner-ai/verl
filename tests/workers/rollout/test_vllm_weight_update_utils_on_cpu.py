@@ -133,8 +133,12 @@ class _ToyModel(torch.nn.Module):
 
 
 class _FakeVllmConfig:
-    def __init__(self, speculative_config=None):
+    def __init__(self, speculative_config=None, tie_word_embeddings=True):
         self.speculative_config = speculative_config
+        # _update_weights reads hf_config.tie_word_embeddings to decide on the tied lm_head aliases.
+        self.model_config = types.SimpleNamespace(
+            hf_config=types.SimpleNamespace(tie_word_embeddings=tie_word_embeddings)
+        )
 
 
 class _FakeModelRunner:
@@ -235,6 +239,23 @@ def test_vllm_update_weights_aliases_tied_lm_head_into_same_load():
     )
     assert "language_model.lm_head.weight" in loaded_param_names
     assert "language_model.model.embed_tokens.weight" in loaded_param_names
+
+
+def test_vllm_update_weights_drops_visual_weights_for_text_only_model():
+    """A multimodal checkpoint served text-only (Qwen3.5) sends visual.* tensors the vLLM model has no place for."""
+    model = _ToyModel()
+    loaded_param_names = []
+    model.load_weights = lambda weights: loaded_param_names.extend(name for name, _ in weights)
+    worker = object.__new__(vLLMColocateWorkerExtension)
+    worker.model_runner = _FakeModelRunner(model)
+
+    weights = [
+        ("model.layers.0.linear.weight", torch.ones(4, 4, dtype=torch.float32)),
+        ("model.visual.blocks.0.attn.qkv.weight", torch.ones(4, 4, dtype=torch.float32)),
+    ]
+    worker._update_weights(weights, peft_config=None, base_sync_done=False)
+
+    assert loaded_param_names == ["model.layers.0.linear.weight"]
 
 
 def test_vllm_update_weights_syncs_buffers_to_mtp_drafter():

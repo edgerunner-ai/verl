@@ -33,6 +33,7 @@ from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
 from verl.utils.vllm.vllm_quant_utils import apply_vllm_quant_patches, is_fp8_model, load_quanted_weights
 from verl.workers.rollout.vllm_rollout.weight_update_utils import (
     apply_buffer_updates,
+    drop_vision_weights_without_target,
     ensure_tied_embed_aliases,
     split_buffer_updates,
 )
@@ -391,6 +392,8 @@ class vLLMColocateWorkerExtension:
                 weights = ensure_tied_embed_aliases(
                     weights, include_language_model_alias=include_mm_alias
                 )
+            # A multimodal checkpoint served text-only (Qwen3.5) still sends visual.* tensors.
+            weights = drop_vision_weights_without_target(self.model_runner.model, weights)
             param_updates, buffer_updates, named_buffers = split_buffer_updates(self.model_runner.model, weights)
             # Add the FP8 related logic here as sharding manager has been deprecated.
             # Check if FP8 quantization is enabled and apply appropriate weight loading
