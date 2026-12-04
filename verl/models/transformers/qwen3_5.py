@@ -39,8 +39,18 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
 
 
 def _call_accepts_kwarg(fn, name: str) -> bool:
-    params = signature(fn).parameters
-    return name in params or any(param.kind == param.VAR_KEYWORD for param in params.values())
+    """True only if ``fn`` declares ``name`` as a parameter.
+
+    A bare ``**kwargs`` does not count. transformers' torch fallback ``torch_chunk_gated_delta_rule`` (bound when
+    fla is not importable) takes ``**kwargs`` and silently drops ``cu_seqlens``, so treating ``**kwargs`` as support
+    ran the recurrence straight across packed-row boundaries instead of taking the per-row split below. FLA's
+    ``chunk_gated_delta_rule`` declares ``cu_seqlens``, ``cu_seqlens_cpu`` and ``cp_context`` by name (its
+    decorators keep ``__wrapped__``, which ``signature`` follows), so it still gets the varlen path.
+    """
+    try:
+        return name in signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _prepare_packed_seq_idx(cu_seqlens: torch.LongTensor, cu_seqlens_cpu: Optional[torch.LongTensor]):
