@@ -12,11 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
+
 import torch
 
 WeightUpdate = tuple[str, torch.Tensor]
 
 _LM_HEAD_SUFFIX = "lm_head.weight"
+_VISION_NAME = re.compile(r"(^|\.)visual\.")
+
+
+def drop_vision_weights_without_target(model: torch.nn.Module, weights: list[WeightUpdate]) -> list[WeightUpdate]:
+    """Drop vision-tower tensors when the served vLLM model has no vision tower.
+
+    A multimodal checkpoint such as Qwen3.5 is trained by FSDP as ``*ForConditionalGeneration``
+    and can be served text-only (``hf_overrides.architectures: [Qwen3_5ForCausalLM]``). The
+    actor still sends the vision tower's ``visual.*`` / ``model.visual.*`` tensors, and the text
+    model's ``load_weights`` raises on them ("There is no module or parameter named 'visual'").
+
+    A no-op when the batch has no vision tensors or the served model has a vision tower, so
+    multimodal serving is unchanged.
+    """
+    if not any(_VISION_NAME.search(name) for name, _ in weights):
+        return weights
+    if any(_VISION_NAME.search(name) for name, _ in model.named_parameters()):
+        return weights
+    return [(name, tensor) for name, tensor in weights if not _VISION_NAME.search(name)]
 
 
 def ensure_tied_embed_aliases(
